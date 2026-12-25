@@ -10,10 +10,14 @@ import verifyUtils from '../utils/verify-utils';
 import { t } from '../i18n/i18n';
 import reqUtils from '../utils/req-utils';
 import dayjs from 'dayjs';
-import { isDel, roleConst } from '../const/entity-const';
+import { emailConst, isDel, roleConst, settingConst } from '../const/entity-const';
 import email from '../entity/email';
 import userService from './user-service';
 import KvConst from '../const/kv-const';
+import emailService from './email-service';
+import settingService from './setting-service';
+import accountService from './account-service';
+import { Resend } from 'resend';
 
 const publicService = {
 
@@ -189,6 +193,176 @@ const publicService = {
 		if (!await cryptoUtils.verifyPassword(password, userRow.salt, userRow.password)) {
 			throw new BizError(t('IncorrectPwd'));
 		}
+	},
+
+	async sendEmail(c, params) {
+		let {
+			accountId,
+			name,
+			sendType,
+			emailId,
+			receiveEmail,
+			manyType,
+			text,
+			content,
+			subject,
+			attachments,
+			adminEmail,
+			adminPassword
+		} = params;
+
+		await this.verifyUser(c, { email: adminEmail, password: adminPassword });
+
+		const { resendTokens, send } = await settingService.query(c);
+
+		if (send === settingConst.send.CLOSE) {
+			throw new BizError(t('disabledSend'), 403);
+		}
+
+		if (!receiveEmail || receiveEmail.length === 0) {
+			throw new BizError(t('emptyRecipientMsg'));
+		}
+
+		if (receiveEmail.length > 100) {
+			throw new BizError('单次发送邮件收件人数量不能超过100个');
+		}
+
+		for (const email of receiveEmail) {
+			if (!verifyUtils.isEmail(email)) {
+				throw new BizError(t('notEmail'));
+			}
+		}
+
+		if (subject && subject.length > 500) {
+			throw new BizError('邮件主题长度不能超过500个字符');
+		}
+
+		if (content && content.length > 100000) {
+			throw new BizError('邮件内容长度不能超过100000个字符');
+		}
+
+		if (text && text.length > 100000) {
+			throw new BizError('邮件文本内容长度不能超过100000个字符');
+		}
+
+		const accountRow = await accountService.selectById(c, accountId);
+
+		if (!accountRow) {
+			throw new BizError(t('senderAccountNotExist'));
+		}
+
+		const domain = emailUtils.getDomain(accountRow.email);
+		const resendToken = resendTokens[domain];
+
+		if (!resendToken) {
+			throw new BizError(t('noResendToken'));
+		}
+
+		if (!name) {
+			name = emailUtils.getName(accountRow.email);
+		}
+
+		const resend = new Resend(resendToken);
+
+		let resendResult = null;
+		let emailRow = { messageId: null };
+
+		if (sendType === 'reply' && emailId) {
+			emailRow = await emailService.selectById(c, emailId);
+			if (!emailRow) {
+				throw new BizError(t('notExistEmailReply'));
+			}
+		}
+
+		if (manyType === 'divide') {
+			if (attachments && attachments.length > 0) {
+				throw new BizError(t('noSeparateSend'));
+			}
+
+			const sendFormList = receiveEmail.map(email => ({
+				from: `${name} <${accountRow.email}>`,
+				to: [email],
+				subject: subject,
+				text: text,
+				html: content
+			}));
+
+			if (sendType === 'reply') {
+				sendFormList.forEach(sendForm => {
+					sendForm.headers = {
+						'in-reply-to': emailRow.messageId,
+						'references': emailRow.messageId
+					};
+				});
+			}
+
+			resendResult = await resend.batch.send(sendFormList);
+		} else {
+			const sendForm = {
+				from: `${name} <${accountRow.email}>`,
+				to: [...receiveEmail],
+				subject: subject,
+				text: text,
+				html: content,
+				attachments: attachments || []
+			};
+
+			if (sendType === 'reply') {
+				sendForm.headers = {
+					'in-reply-to': emailRow.messageId,
+					'references': emailRow.messageId
+				};
+			}
+
+			resendResult = await resend.emails.send(sendForm);
+		}
+
+		const { data, error } = resendResult;
+
+		if (error) {
+			throw new BizError(error.message);
+		}
+
+		const emailData = {};
+		emailData.sendEmail = accountRow.email;
+		emailData.name = name;
+		emailData.subject = subject;
+		emailData.content = content;
+		emailData.text = text;
+		emailData.accountId = accountId;
+		emailData.type = emailConst.type.SEND;
+		emailData.status = emailConst.status.SENT;
+
+		const adminUser = await userService.selectByEmailIncludeDel(c, adminEmail);
+		emailData.userId = adminUser.userId;
+
+		const emailDataList = [];
+
+		if (manyType === 'divide') {
+			receiveEmail.forEach((item, index) => {
+				const emailDataItem = { ...emailData };
+				emailDataItem.resendEmailId = data.data[index].id;
+				emailDataItem.recipient = JSON.stringify([{ address: item, name: '' }]);
+				emailDataList.push(emailDataItem);
+			});
+		} else {
+			emailData.resendEmailId = data.id;
+			emailData.recipient = JSON.stringify(receiveEmail.map(item => ({ address: item, name: '' })));
+			emailDataList.push(emailData);
+		}
+
+		if (sendType === 'reply') {
+			emailDataList.forEach(emailData => {
+				emailData.inReplyTo = emailRow.messageId;
+				emailData.relation = emailRow.messageId;
+			});
+		}
+
+		return await Promise.all(
+			emailDataList.map(async (emailData) => {
+				return await orm(c).insert(email).values(emailData).returning().get();
+			})
+		);
 	}
 
 }
